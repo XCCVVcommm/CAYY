@@ -1,0 +1,602 @@
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
+local StarterGui = game:GetService("StarterGui")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local VirtualInputManager = Instance.new("VirtualInputManager")
+local VirtualUser = cloneref and cloneref(game:GetService("VirtualUser")) or game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local Mouse = LocalPlayer:GetMouse()
+
+-- 只保留 UI 库，删除 ESP 库
+local UI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Xingtaiduan/Script/refs/heads/main/Library/Lua_Ware.lua"))()
+local Notify = loadstring(game:HttpGet("https://raw.githubusercontent.com/Xingtaiduan/Script/refs/heads/main/Library/Notification.lua"))()
+
+local flags = UI.flags
+local connections = {}
+
+local function addConnection(conn)
+    table.insert(connections, conn)
+end
+
+local function cleanup()
+    for _, conn in ipairs(connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    connections = {}
+end
+
+local function notification(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = duration or 5
+        })
+    end)
+end
+
+local screenOffsetX, screenOffsetY = (function()
+    local gui = Instance.new("ScreenGui", CoreGui)
+    gui.Enabled = false
+    local frame = Instance.new("Frame", gui)
+    local clone = gui:Clone()
+    gui.SafeAreaCompatibility = Enum.SafeAreaCompatibility.FullscreenExtension
+    gui.ScreenInsets = Enum.ScreenInsets.None
+    local dx, dy = clone.AbsolutePosition.X - gui.AbsolutePosition.X, clone.AbsolutePosition.Y - gui.AbsolutePosition.Y
+    gui:Destroy()
+    clone:Destroy()
+    return dx, dy
+end)()
+
+local isMobile = table.find({Enum.Platform.Android, Enum.Platform.IOS}, UserInputService:GetPlatform()) ~= nil
+
+-- NPC 检测（保留，因为自瞄可打 NPC）
+local npcModels = {}
+local unanchoredParts = {}
+
+local function isNPC(model)
+    return model:IsA("Model") and model.Parent and model.Parent:IsA("Model")
+end
+
+local function canNetworkOwn(part)
+    return not part:IsGrounded() and not part.Anchored and part.ReceiveAge == 0
+end
+
+task.spawn(function()
+    for _, descendant in ipairs(workspace:GetDescendants()) do
+        if isNPC(descendant) then
+            npcModels[descendant.Parent] = true
+        end
+        if descendant:IsA("BasePart") and not descendant.Anchored then
+            table.insert(unanchoredParts, descendant)
+        end
+    end
+end)
+
+workspace.DescendantAdded:Connect(function(instance)
+    if isNPC(instance) then
+        npcModels[instance.Parent] = true
+    elseif instance:IsA("BasePart") and not instance.Anchored then
+        table.insert(unanchoredParts, instance)
+    end
+end)
+
+workspace.DescendantRemoving:Connect(function(instance)
+    if isNPC(instance) then
+        npcModels[instance.Parent] = nil
+    end
+end)
+
+local function getTargets(includePlayers, includeNPCs, teamCheck)
+    local targets = {}
+    if includePlayers then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and not teamCheck then
+                table.insert(targets, player.Character)
+            end
+        end
+    end
+    if includeNPCs then
+        for model, _ in pairs(npcModels) do
+            if model ~= LocalPlayer.Character then
+                table.insert(targets, model)
+            end
+        end
+    end
+    return targets
+end
+
+-- 玩家选择相关
+flags.typeofName = "用户名(UserName)"
+local playerNames = {}
+local selectedPlayer = nil
+local teleportDelay = 0.5
+
+local function updatePlayerNames()
+    playerNames = {"All"}
+    if flags.typeofName == "用户名(UserName)" then
+        for _, player in ipairs(Players:GetChildren()) do
+            table.insert(playerNames, player.Name)
+        end
+    elseif flags.typeofName == "昵称(DisplayName)" then
+        for _, player in ipairs(Players:GetChildren()) do
+            table.insert(playerNames, player.DisplayName)
+        end
+    end
+    task.wait()
+    table.sort(playerNames, function(a, b) return a:lower() < b:lower() end)
+end
+updatePlayerNames()
+
+local function findPlayer(name, showError)
+    local searchName = name:gsub("%s+", "")
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Name:lower():match("^" .. searchName:lower()) or player.DisplayName:lower():match("^" .. searchName:lower()) then
+            return player
+        end
+    end
+    if showError then notification("XA：错误", "未找到玩家", 5) end
+    return nil
+end
+
+local function validatePlayer()
+    if not selectedPlayer then
+        notification("XA：错误", "请先选择玩家", 5)
+        return true
+    end
+    if selectedPlayer ~= "All" and not Players:FindFirstChild(selectedPlayer) then
+        notification("XA：错误", "该玩家已离开", 5)
+        return true
+    end
+    return false
+end
+
+-- 飞升功能
+local function startFling()
+    if not selectedPlayer then return end
+    local targetPlayers = {}
+    if selectedPlayer == "All" then
+        targetPlayers = Players:GetPlayers()
+    else
+        targetPlayers = {findPlayer(selectedPlayer)}
+    end
+    
+    local originalCFrame = LocalPlayer.Character.HumanoidRootPart.CFrame
+    local originalDestroyHeight = workspace.FallenPartsDestroyHeight
+    LocalPlayer.Character.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+    workspace.FallenPartsDestroyHeight = 0/0
+    
+    for _, target in pairs(targetPlayers) do
+        local targetChar = target.Character
+        if targetChar then
+            local hrp = targetChar:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                Camera.CameraSubject = targetChar
+                local function flingSequence(cframeOffset, angle)
+                    LocalPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(hrp.Position) * cframeOffset * angle
+                    LocalPlayer.Character.HumanoidRootPart.Velocity = Vector3.new(0, 1000000, 0)
+                end
+                task.wait()
+                local speed = hrp.Velocity.Magnitude
+                local moveDir = targetChar.Humanoid.MoveDirection
+                local angles = CFrame.Angles(math.rad(100), 0, 0)
+                flingSequence(CFrame.new(0, 1.5, 0) + moveDir * speed / 1.25, angles)
+                task.wait()
+                flingSequence(CFrame.new(0, -1.5, 0) + moveDir * speed / 1.25, angles)
+                task.wait()
+                flingSequence(CFrame.new(2.25, 1.5, -2.25) + moveDir * speed / 1.25, angles)
+                task.wait()
+                flingSequence(CFrame.new(-2.25, -1.5, 2.25) + moveDir * speed / 1.25, angles)
+                task.wait()
+                flingSequence(CFrame.new(0, 1.5, 0) + moveDir, angles)
+                task.wait()
+                flingSequence(CFrame.new(0, -1.5, 0) + moveDir, angles)
+            end
+        end
+    end
+    
+    LocalPlayer.Character.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
+    if (LocalPlayer.Character.HumanoidRootPart.Position - originalCFrame.Position).Magnitude < 20 then
+        LocalPlayer.Character.HumanoidRootPart.CFrame = originalCFrame * CFrame.new(0, 0.5, 0)
+    end
+    LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+    Camera.CameraSubject = LocalPlayer.Character.Humanoid
+    for _, part in ipairs(LocalPlayer.Character:GetChildren()) do
+        if part:IsA("BasePart") then
+            part.Velocity = Vector3.zero
+            part.RotVelocity = Vector3.zero
+        end
+    end
+    task.wait()
+    if not LocalPlayer.Character.HumanoidRootPart then
+        workspace.FallenPartsDestroyHeight = originalDestroyHeight
+        return true
+    end
+    return (LocalPlayer.Character.HumanoidRootPart.Position - originalCFrame.Position).Magnitude < 20
+end
+
+-- 自瞄配置
+local aimbotConfig = {
+    Enabled = false,
+    FovPosition = "准星",
+    LockMethod = "相机",
+    AimPart = "Head",
+    TeamCheck = false,
+    WallCheck = false,
+    AliveCheck = false,
+    MaxDistance = 400,
+    Smoothness = 0.6,
+    Prediction = 0.15,
+    Targets = {Players = true, NPCs = false},
+    FacingWhenAimbot = false
+}
+
+local currentTarget = nil
+local closestDistance = math.huge
+local validAimParts = {"Head", "HumanoidRootPart"}
+
+local function checkWall(target, ignoreList)
+    if not aimbotConfig.WallCheck then return true end
+    local origin = Camera.CFrame.Position
+    return workspace:FindPartOnRayWithIgnoreList(Ray.new(origin, target.Position - origin), ignoreList) == nil
+end
+
+local function findBestTarget()
+    closestDistance = math.huge
+    local targets = getTargets(aimbotConfig.Targets.Players, aimbotConfig.Targets.NPCs, aimbotConfig.TeamCheck)
+    for _, target in pairs(targets) do
+        if target and LocalPlayer.Character and LocalPlayer.Character.HumanoidRootPart then
+            local aimPart = target:FindFirstChild(aimbotConfig.AimPart == "随机" and validAimParts[math.random(2)] or aimbotConfig.AimPart)
+            if aimPart then
+                local inRange = (LocalPlayer.Character.HumanoidRootPart.Position - aimPart.Position).Magnitude < aimbotConfig.MaxDistance
+                if not aimbotConfig.AliveCheck then inRange = true end
+                if aimPart and inRange then
+                    local screenPos, onScreen = Camera:WorldToViewportPoint(aimPart.Position)
+                    if onScreen then
+                        local fovCenter = aimbotConfig.FovPosition == "准星" and Camera.ViewportSize / 2 or UserInputService:GetMouseLocation()
+                        local distance = (fovCenter - Vector2.new(screenPos.X, screenPos.Y)).Magnitude
+                        if distance <= (aimbotConfig.ShowFOV and fovCircle.Radius or 1e9) then
+                            local visible = checkWall(aimPart, {LocalPlayer.Character, target})
+                            if distance < closestDistance and visible then
+                                currentTarget = aimPart
+                                closestDistance = distance
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return currentTarget
+end
+
+local function applyAimbot(target)
+    if not target then return end
+    if aimbotConfig.LockMethod == "鼠标" then
+        local mousePos = UserInputService:GetMouseLocation()
+        local screenPos = Camera:WorldToViewportPoint(target.Position + target.Velocity * aimbotConfig.Prediction)
+        local delta = Vector2.new(screenPos.X, screenPos.Y) - Vector2.new(mousePos.X, mousePos.Y)
+        mousemoverel(delta.X * aimbotConfig.Smoothness, delta.Y * aimbotConfig.Smoothness)
+    elseif aimbotConfig.LockMethod == "相机" then
+        local lookAt = CFrame.lookAt(Camera.CFrame.Position, Camera.CFrame.Position + (target.Position + target.Velocity * aimbotConfig.Prediction - Camera.CFrame.Position).Unit)
+        if aimbotConfig.Smoothness > 0 then
+            Camera.CFrame = Camera.CFrame:Lerp(lookAt, aimbotConfig.Smoothness)
+        else
+            Camera.CFrame = lookAt
+        end
+    else
+        local screenPos = Camera:WorldToViewportPoint(target.Position + target.Velocity * aimbotConfig.Prediction)
+        local viewCenter = Camera.ViewportSize / 2
+        if screenPos then
+            local delta = Vector2.new(screenPos.X, screenPos.Y) - viewCenter
+            VirtualInputManager:SendTouchEvent(1, 0, 0, 0)
+            VirtualInputManager:SendTouchEvent(1, 1, delta.X * aimbotConfig.Smoothness, delta.Y * aimbotConfig.Smoothness)
+            VirtualInputManager:SendTouchEvent(1, 2, delta.X * aimbotConfig.Smoothness, delta.Y * aimbotConfig.Smoothness)
+        end
+        if aimbotConfig.FacingWhenAimbot then
+            LocalPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(LocalPlayer.Character.HumanoidRootPart.Position, target.Position)
+        end
+    end
+end
+
+-- 绘制元素
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 2
+fovCircle.Color = Color3.fromRGB(255, 255, 255)
+fovCircle.Filled = false
+fovCircle.Radius = 60
+fovCircle.Position = Camera.ViewportSize / 2
+fovCircle.Visible = false
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Parent = CoreGui
+
+local targetBox = Instance.new("Frame", screenGui)
+targetBox.BackgroundColor3 = Color3.fromRGB(85, 170, 255)
+targetBox.Size = UDim2.new(0, 15, 0, 15)
+targetBox.Visible = false
+
+local targetText = Instance.new("TextLabel", screenGui)
+targetText.Size = UDim2.new(0, 50, 0, 10)
+targetText.Position = UDim2.new(0, 100, 0, 50)
+targetText.TextSize = 16
+targetText.Font = Enum.Font.SourceSansBold
+targetText.Text = "当前瞄准：无"
+targetText.TextColor3 = Color3.new(1, 1, 1)
+targetText.TextStrokeColor3 = Color3.new(0, 0, 0)
+targetText.TextStrokeTransparency = 0.6
+targetText.BackgroundTransparency = 1
+targetText.ZIndex = 50
+targetText.Visible = false
+Instance.new("UICorner", targetBox).CornerRadius = UDim.new(0, 10)
+Instance.new("UIStroke", targetBox).Thickness = 1.5
+
+local tracerLine = Drawing.new("Line")
+tracerLine.Color = Color3.new(1, 1, 1)
+tracerLine.Thickness = 1
+tracerLine.Visible = false
+
+local crosshairH = Drawing.new("Line")
+crosshairH.Color = Color3.new(1, 1, 1)
+crosshairH.Thickness = 1
+crosshairH.Visible = false
+local crosshairV = Drawing.new("Line")
+crosshairV.Color = Color3.new(1, 1, 1)
+crosshairV.Thickness = 1
+crosshairV.Visible = false
+local center = Camera.ViewportSize / 2
+crosshairH.From = Vector2.new(center.X - 10, center.Y)
+crosshairH.To = Vector2.new(center.X + 10, center.Y)
+crosshairV.From = Vector2.new(center.X, center.Y - 10)
+crosshairV.To = Vector2.new(center.X, center.Y + 10)
+
+local shootButton = Instance.new("TextButton", screenGui)
+shootButton.Text = "射击"
+shootButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+shootButton.BackgroundColor3 = Color3.fromRGB(31, 31, 31)
+shootButton.BackgroundTransparency = 0.5
+shootButton.Position = UDim2.new(0, 645, 0, 165)
+shootButton.Size = UDim2.new(0, 55, 0, 55)
+shootButton.Draggable = true
+shootButton.Visible = false
+shootButton.ZIndex = 5
+Instance.new("UICorner", shootButton)
+
+local aimbotToggle = Instance.new("TextButton", screenGui)
+aimbotToggle.TextSize = 10
+aimbotToggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+aimbotToggle.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+aimbotToggle.BackgroundTransparency = 0.5
+aimbotToggle.Size = UDim2.new(0, 48, 0, 48)
+aimbotToggle.Text = "OFF"
+aimbotToggle.Position = UDim2.new(0, 16, 0, 48)
+aimbotToggle.Draggable = true
+aimbotToggle.Visible = false
+Instance.new("UICorner", aimbotToggle)
+
+-- 菜单创建
+local menu = UI:CreateWindow("XA Hub", {
+    Subtitle = "脚本作者 无解 | QQ:3490168468",
+    Icon = "104645605199482",
+    Keybind = Enum.KeyCode.RightControl
+})
+
+-- 通用 Tab
+local mainTab = menu:Tab("通用", "6035145364")
+
+local infoSection = mainTab:Section("信息", false)
+infoSection:Label("您的用户名：" .. LocalPlayer.Name)
+infoSection:Label("您的昵称：" .. LocalPlayer.DisplayName)
+infoSection:Label("UserId：" .. LocalPlayer.UserId)
+infoSection:Label("账号年龄：" .. LocalPlayer.AccountAge)
+infoSection:Label("注入器名称：" .. identifyexecutor())
+infoSection:Label("注入器等级：" .. (getthreadidentity or function() return "未知" end)())
+infoSection:Label("最大玩家数：" .. Players.MaxPlayers)
+infoSection:Label("GameId：" .. game.GameId)
+infoSection:Label("PlaceId：" .. game.PlaceId)
+
+local playerSelectSection = mainTab:Section("选择玩家", false)
+playerSelectSection:Label("提示：All代表所有人")
+
+playerSelectSection:Dropdown("名称类型", "typeofName", {"用户名(UserName)","昵称(DisplayName)"}, 2, function(value)
+    flags.typeofName = value
+    updatePlayerNames()
+    playerDropdown:SetOptions(playerNames)
+end)
+
+local playerDropdown = playerSelectSection:Dropdown("选择玩家", "Dropdown", playerNames, function(value)
+    if value == "All" then tpDelaySlider.Visible = true else tpDelaySlider.Visible = false end
+    if flags.typeofName == "昵称(DisplayName)" then
+        for _, player in ipairs(Players:GetChildren()) do
+            if player.DisplayName == value then selectedPlayer = player.Name; break end
+        end
+    else
+        selectedPlayer = value
+    end
+end)
+
+playerSelectSection:Button("传送", function()
+    if validatePlayer() then return end
+    if selectedPlayer == "All" then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player.Character then
+                LocalPlayer.Character:PivotTo(player.Character:GetPivot())
+                task.wait(teleportDelay)
+            end
+        end
+    else
+        local target = Players[selectedPlayer]
+        if target and target.Character then LocalPlayer.Character:PivotTo(target.Character:GetPivot()) end
+    end
+end)
+
+local tpDelaySlider = playerSelectSection:Slider("传送延迟", teleportDelay, 0, 5, true, function(value) teleportDelay = value end)
+tpDelaySlider.Visible = false
+
+playerSelectSection:Button("飞升", function()
+    if validatePlayer() then return end
+    startFling()
+end)
+
+playerSelectSection:Toggle("镜头跟随", false, function(value)
+    if value then
+        if validatePlayer() then return end
+        if selectedPlayer == "All" then notification("XA：错误", "暂不支持用All", 5); return end
+        local targetChar = Players[selectedPlayer].Character
+        Camera.CameraSubject = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
+    else
+        Camera.CameraSubject = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    end
+end)
+
+local playerSettingsSection = mainTab:Section("玩家设置", false)
+playerSettingsSection:Slider("移动速度", 16, 0, 500, false, function(value)
+    if LocalPlayer.Character then
+        local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if humanoid then humanoid.WalkSpeed = value end
+    end
+end)
+playerSettingsSection:Slider("跳跃力量", 50, 0, 500, false, function(value)
+    if LocalPlayer.Character then
+        local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if humanoid then humanoid.JumpPower = value end
+    end
+end)
+playerSettingsSection:Toggle("使用跳跃力量", false, function(value)
+    if LocalPlayer.Character then
+        local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if humanoid then humanoid.UseJumpPower = value end
+    end
+end)
+playerSettingsSection:Slider("视野范围", Camera.FieldOfView, 0, 120, true, function(value) Camera.FieldOfView = value end)
+playerSettingsSection:Slider("重力", workspace.Gravity, 0, 200, false, function(value) workspace.Gravity = value end)
+
+-- 自瞄 Tab
+local aimbotTab = menu:Tab("自瞄", "6035145364")
+local aimbotMainSection = aimbotTab:Section("自瞄设置", false)
+
+local aimbotToggleBtn = aimbotMainSection:Toggle("自瞄开关", false, function(value)
+    aimbotConfig.Enabled = value
+    if not value then
+        fovCircle.Visible = false
+    else
+        if aimbotConfig.ShowFOV then fovCircle.Visible = true end
+    end
+end)
+
+aimbotMainSection:Slider("平滑度", 0.6, 0, 1, true, function(value) aimbotConfig.Smoothness = value end)
+aimbotMainSection:Slider("FOV范围", 400, 1, 2000, false, function(value)
+    aimbotConfig.MaxDistance = value
+    fovCircle.Radius = value
+end)
+aimbotMainSection:Dropdown("瞄准部位", {"Head","HumanoidRootPart"}, function(value) aimbotConfig.AimPart = value end, true, "Head")
+aimbotMainSection:Toggle("忽略队友", function(value) aimbotConfig.TeamCheck = value end, true)
+aimbotMainSection:Toggle("穿墙自瞄", function(value) aimbotConfig.WallCheck = value end, false)
+aimbotMainSection:Toggle("显示FOV圆圈", function(value)
+    aimbotConfig.ShowFOV = value
+    fovCircle.Visible = value and aimbotConfig.Enabled
+end, false)
+aimbotMainSection:Toggle("对敌转向", false, function(value) aimbotConfig.FacingWhenAimbot = value end)
+aimbotMainSection:Toggle("准星", false, function(value)
+    crosshairH.Visible = value
+    crosshairV.Visible = value
+end)
+aimbotMainSection:Toggle("射击按钮", false, function(value) shootButton.Visible = value end)
+aimbotMainSection:Toggle("自瞄状态", false, function(value) aimbotToggle.Visible = value end)
+
+aimbotMainSection:Dropdown("锁定模式", {"相机","鼠标","触摸"}, 1, function(value) aimbotConfig.LockMethod = value end)
+aimbotMainSection:Dropdown("FOV位置", {"准星","鼠标"}, 1, function(value) aimbotConfig.FovPosition = value end)
+aimbotMainSection:Toggle("玩家自瞄", true, function(value) aimbotConfig.Targets.Players = value end)
+aimbotMainSection:Toggle("NPC自瞄", false, function(value) aimbotConfig.Targets.NPCs = value end)
+aimbotMainSection:Toggle("存活检查", false, function(value) aimbotConfig.AliveCheck = value end)
+aimbotMainSection:Slider("最大距离", 800, 100, 2000, false, function(value) aimbotConfig.MaxDistance = value end)
+aimbotMainSection:Slider("预判(毫秒)", 150, 0, 500, false, function(value) aimbotConfig.Prediction = value / 1000 end)
+
+local function updateAimbotToggleUI()
+    aimbotToggle.Text = aimbotConfig.Enabled and "ON" or "OFF"
+    aimbotToggle.BackgroundColor3 = aimbotConfig.Enabled and Color3.fromRGB(0,255,0) or Color3.fromRGB(255,0,0)
+end
+addConnection(aimbotToggle.MouseButton1Click:Connect(function()
+    aimbotConfig.Enabled = not aimbotConfig.Enabled
+    updateAimbotToggleUI()
+    aimbotToggleBtn:SetState(aimbotConfig.Enabled)
+end))
+updateAimbotToggleUI()
+
+-- 渲染循环
+addConnection(RunService.RenderStepped:Connect(function()
+    local target = findBestTarget()
+    if aimbotConfig.Enabled then
+        applyAimbot(target)
+    end
+
+    local fovPos = aimbotConfig.FovPosition == "准星" and Camera.ViewportSize / 2 or UserInputService:GetMouseLocation()
+    if fovCircle.Visible then fovCircle.Position = fovPos end
+
+    if target and aimbotConfig.ShowTarget then
+        local screenPos = Camera:WorldToScreenPoint(target.Position)
+        if screenPos then
+            targetBox.Position = UDim2.new(0, screenPos.X - targetBox.AbsoluteSize.X/2, 0, screenPos.Y - targetBox.AbsoluteSize.Y/2)
+            targetBox.Visible = true
+            targetText.Text = "当前瞄准：" .. target.Parent.Name
+        else
+            targetBox.Visible = false
+            targetText.Text = "当前瞄准：无"
+        end
+    else
+        targetBox.Visible = false
+        targetText.Text = "当前瞄准：无"
+    end
+
+    if flags.TargetLine and target then
+        local screenPos = Camera:WorldToViewportPoint(target.Position)
+        if screenPos then
+            tracerLine.From = fovPos
+            tracerLine.To = Vector2.new(screenPos.X, screenPos.Y)
+            tracerLine.Visible = true
+        end
+    end
+end))
+
+shootButton.MouseButton1Click:Connect(function()
+    if not currentTarget then return end
+    local screenPos = Camera:WorldToViewportPoint(currentTarget.Position)
+    if screenPos then
+        local touchId = math.random(999)
+        VirtualInputManager:SendTouchEvent(touchId, 0, screenPos.X + screenOffsetX, screenPos.Y)
+        VirtualInputManager:SendTouchEvent(touchId, 2, screenPos.X + screenOffsetX, screenPos.Y)
+    end
+end)
+
+-- 简单的界面设置（可选，保留菜单键等）
+local settingsTab = menu:Tab("设置", "6035145364")
+local settingsSection = settingsTab:Section("界面设置", false)
+settingsSection:Textbox("透明度", "Textbox", "0.8", function(value)
+    local alpha = tonumber(value) or 0.8
+    UI.Gui.Main.BackgroundTransparency = alpha
+    UI.Gui.Main.SB.BackgroundTransparency = alpha
+    UI.Gui.Main.SB.Side.BackgroundTransparency = alpha
+end)
+settingsSection:Keybind("菜单键", "Keybind", Enum.KeyCode.RightControl, function(value)
+    UI.ToggleKeybind = Enum.KeyCode[value]
+end)
+settingsSection:Button("重设菜单位置", function()
+    UI.Gui.Open.Position = UDim2.new(0.00829315186, 0, 0.31107837, 0)
+end)
+
+notification("XA：提示", "脚本加载完成（精简版）", 5)
+print("XA Hub 精简版加载完成，按 RightControl 打开菜单")
+
+cleanup()
